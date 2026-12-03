@@ -11,6 +11,8 @@ use crate::diagnostics::canonical_json_bytes;
 
 const CATALOG: &[u8] = include_bytes!("../../contracts/processor-performance-v1.json");
 const VECTOR: &[u8] = include_bytes!("../../vectors/processor-coverage-performance-v1.json");
+/// Logical block ext4 and xfs require of an `O_DIRECT` write length.
+const DIRECT_BLOCK_BYTES: usize = 4096;
 
 #[test]
 fn owner_catalog_and_signed_vector_match_their_pins() {
@@ -115,6 +117,9 @@ impl Write for FakeDisk<'_> {
         self.clock.advance(self.write_time);
         if let Some(error) = self.write_error {
             return Err(io::Error::from_raw_os_error(error));
+        }
+        if self.direct && bytes.len() % DIRECT_BLOCK_BYTES != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
         self.content.write(bytes)
     }
@@ -235,9 +240,57 @@ fn quota_or_full_volume_keeps_writable_space_and_fails_disk() {
 fn no_free_bytes_reports_disk_unsupported_without_opening_a_file() {
     let clock = Clock::new();
     let now = || clock.now();
-    let failure = disk::measure(&clock.budget(&now), 19).unwrap_err();
-    assert_eq!(failure.code, ErrorCode::Unsupported);
-    assert_eq!(failure.write_error, None);
+    // 19 rounds to zero before alignment. Just under one chunk of the 5%
+    // rule is non-zero until it is rounded down, and still opens nothing.
+    for available in [19, 20 * (CHUNK_BYTES as u64) - 1] {
+        let failure = disk::measure(&clock.budget(&now), available).unwrap_err();
+        assert_eq!(failure.code, ErrorCode::Unsupported);
+        assert_eq!(failure.write_error, None);
+    }
+}
+
+#[test]
+fn unaligned_direct_write_is_reported_cached() {
+    let clock = Clock::new();
+    let now = || clock.now();
+    let observed = json_measurement(
+        disk::measure_file(
+            &clock.budget(&now),
+            FakeDisk::new(&clock),
+            CHUNK_BYTES as u32 + DIRECT_BLOCK_BYTES as u32 / 8,
+            &mut [0x45; CHUNK_BYTES],
+        )
+        .map_err(|error| error.code),
+    );
+    assert_eq!(observed["status"], "observed");
+    assert_eq!(observed["method"], "cached");
+}
+
+#[test]
+fn unaligned_available_bytes_still_report_direct() {
+    // availableBytes = 1_000_000_000 → 50_000_000, whose last 64 KiB chunk
+    // would be 61_568 bytes and not a multiple of 4096.
+    let rounded = disk::scratch_bytes(1_000_000_000).unwrap();
+    assert_eq!(rounded, 49_938_432);
+    assert_eq!(rounded % CHUNK_BYTES as u32, 0);
+
+    let available = 20 * (CHUNK_BYTES as u64 + 512);
+    let bytes = disk::scratch_bytes(available).unwrap();
+    assert_eq!(bytes, CHUNK_BYTES as u32);
+    let clock = Clock::new();
+    let now = || clock.now();
+    let observed = json_measurement(
+        disk::measure_file(
+            &clock.budget(&now),
+            FakeDisk::new(&clock),
+            bytes,
+            &mut [0x45; CHUNK_BYTES],
+        )
+        .map_err(|error| error.code),
+    );
+    assert_eq!(observed["status"], "observed");
+    assert_eq!(observed["method"], "direct");
+    assert_eq!(observed["bytes"], bytes);
 }
 
 #[test]

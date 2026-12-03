@@ -163,11 +163,23 @@ fn open_scratch(root: &Path) -> Result<File, Failure> {
     Ok(file)
 }
 
-pub(super) fn measure(budget: &Budget<'_>, available: u64) -> Result<Observation, Failure> {
-    let bytes = (available / 20).min(u64::from(MAX_BYTES)) as u32;
+/// Five percent of free space, at most 256 MiB, in whole [`CHUNK_BYTES`].
+///
+/// A short final `O_DIRECT` write is rejected (`EINVAL`) unless its length
+/// is a multiple of the filesystem block. Rounding down keeps every write
+/// one full chunk. Zero after rounding is unsupported and opens no file.
+pub(super) fn scratch_bytes(available: u64) -> Result<u32, ErrorCode> {
+    let raw = (available / 20).min(u64::from(MAX_BYTES));
+    let bytes = (raw - raw % (CHUNK_BYTES as u64)) as u32;
     if bytes == 0 {
-        return Err(ErrorCode::Unsupported.into());
+        Err(ErrorCode::Unsupported)
+    } else {
+        Ok(bytes)
     }
+}
+
+pub(super) fn measure(budget: &Budget<'_>, available: u64) -> Result<Observation, Failure> {
+    let bytes = scratch_bytes(available)?;
     let mut buffer = Box::new(AlignedBuffer([0; CHUNK_BYTES]));
     getrandom::fill(&mut buffer.0).map_err(|_| ErrorCode::IoFailed)?;
     budget.check()?;
