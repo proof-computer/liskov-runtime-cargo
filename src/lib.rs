@@ -20,6 +20,7 @@ pub mod logging;
 pub mod memory;
 pub mod payload_download;
 pub mod payload_protocol;
+pub mod performance;
 pub mod precontact;
 pub mod probe;
 pub mod processor_facts;
