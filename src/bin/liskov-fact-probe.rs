@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use liskov_runtime_cargo::network_traversal::{
     run_external_traversal, run_offline_traversal_scenario,
 };
+use liskov_runtime_cargo::performance::run_performance_probe_self_test;
 use liskov_runtime_cargo::processor_facts::run_fact_probe_self_test;
 
 fn main() -> ExitCode {
@@ -14,7 +15,8 @@ fn main() -> ExitCode {
             if !run_fact_probe_self_test() {
                 Err("processor fact fixture failed")
             } else {
-                run_offline_traversal_scenario(input.as_slice())
+                run_performance_probe_self_test()
+                    .and_then(|()| run_offline_traversal_scenario(input.as_slice()))
                     .map(|_| println!("liskov-fact-probe: ok"))
             }
         }

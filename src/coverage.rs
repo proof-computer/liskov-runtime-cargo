@@ -14,6 +14,7 @@
 //! bodies, signatures, nonces, or identity.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +23,9 @@ use sha2::{Digest, Sha256};
 use crate::bridge::Bridge;
 use crate::diagnostics::{DiagnosticHandle, DiagnosticStatus, canonical_json_bytes};
 use crate::hardware::{collect_hardware_source_readings, hardware_metric_digest};
+use crate::performance::{
+    PerformanceCapability, PerformanceSampler, ProcessorPerformanceV1, SystemPerformanceSampler,
+};
 use crate::processor_facts::{
     AndroidFactCollector, AndroidPropertyCollector, BridgeFactSigner, ExecutionFactCollector,
     FactClock, FactSigner, HttpsResultDelivery, LinuxExecutionCollector, ResultDelivery,
@@ -69,6 +73,8 @@ pub struct CoverageResultV1 {
     pub inbound_reachability: Option<crate::inbound_reachability_contract::InboundReachabilityV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_traversal: Option<Box<crate::network_traversal::NetworkTraversalV1>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performance: Option<Box<ProcessorPerformanceV1>>,
     pub normalized_metric_digest: String,
     pub challenge: String,
     pub replay_subject: String,
@@ -157,6 +163,8 @@ struct CoverageFactAuthorization {
     network_prober_url: Option<String>,
     #[serde(default)]
     network_traversal: Option<crate::network_traversal::TraversalCapabilityV1>,
+    #[serde(default)]
+    performance: Option<PerformanceCapability>,
 }
 
 impl CoverageFactAuthorization {
@@ -232,6 +240,10 @@ pub fn take_coverage_authorization(
     let raw = bootstrap.fact_authorization.take()?;
     let authorization: CoverageFactAuthorization = serde_json::from_value(raw).ok()?;
     if !authorization.structurally_valid()
+        || authorization
+            .performance
+            .as_ref()
+            .is_some_and(|capability| !capability.is_supported())
         || authorization
             .network_prober_url
             .as_deref()
@@ -313,6 +325,7 @@ pub fn wall_clock_ms() -> Option<u64> {
 
 pub struct CoverageProducerDependencies<'a> {
     pub network: Option<&'a dyn crate::network_sample::NetworkSampler>,
+    pub performance: &'a dyn PerformanceSampler,
     pub clock: &'a dyn FactClock,
     pub signer: &'a dyn FactSigner,
     pub delivery: &'a dyn ResultDelivery,
@@ -398,6 +411,7 @@ pub(crate) fn detached_coverage_task(
         let execution = LinuxExecutionCollector;
         let dependencies = CoverageProducerDependencies {
             network: Some(&crate::network_sample::SystemNetworkSampler),
+            performance: &SystemPerformanceSampler,
             clock: &clock,
             signer: &signer,
             delivery: &delivery,
@@ -561,6 +575,24 @@ pub(crate) fn run_coverage_producer(
         }
     };
 
+    let performance = authorization
+        .performance
+        .as_ref()
+        .filter(|_| coverage.is_native_image_target())
+        .map(|_| {
+            let available_ms = dependencies.clock.now_ms().map_or(0, |now| {
+                authorization
+                    .expires_at_ms
+                    .saturating_sub(now)
+                    .saturating_sub(crate::network_traversal::EXISTING_DELIVERY_RESERVE_MS)
+            });
+            Box::new(
+                dependencies
+                    .performance
+                    .sample(Duration::from_millis(available_ms)),
+            )
+        });
+
     let result = CoverageResultV1 {
         domain: LISKOV_PROCESSOR_COVERAGE_RESULT_DOMAIN_V1.to_owned(),
         application_id: authorization.application_id.clone(),
@@ -581,6 +613,7 @@ pub(crate) fn run_coverage_producer(
         network_sample,
         inbound_reachability,
         network_traversal: None,
+        performance,
         normalized_metric_digest,
         challenge: authorization.challenge.clone(),
         replay_subject: authorization.replay_subject.clone(),
@@ -718,6 +751,23 @@ mod tests {
 
     fn taken(block: Value) -> Option<CoverageAuthorization> {
         take_coverage_authorization(&mut bootstrap(Some(block)))
+    }
+
+    struct UnexpectedPerformance;
+
+    impl PerformanceSampler for UnexpectedPerformance {
+        fn sample(&self, _: Duration) -> ProcessorPerformanceV1 {
+            panic!("unauthorized performance capture");
+        }
+    }
+
+    struct FixturePerformance<'a>(&'a Value);
+
+    impl PerformanceSampler for FixturePerformance<'_> {
+        fn sample(&self, available_time: Duration) -> ProcessorPerformanceV1 {
+            assert!(available_time >= Duration::from_secs(90));
+            serde_json::from_value(self.0.clone()).unwrap()
+        }
     }
 
     struct FixedClock(u64);
@@ -871,6 +921,15 @@ mod tests {
         let mut unknown = minted_block();
         unknown["unknownField"] = json!(true);
         assert!(taken(unknown).is_none());
+        for performance in [
+            json!(true),
+            json!({"version": 2}),
+            json!({"version": 1, "extra": 0}),
+        ] {
+            let mut block = minted_block();
+            block["performance"] = performance;
+            assert!(taken(block).is_none());
+        }
         let mut missing = minted_block();
         missing.as_object_mut().unwrap().remove("replaySubject");
         assert!(taken(missing).is_none());
@@ -948,6 +1007,7 @@ mod tests {
             &coverage,
             observation(),
             &CoverageProducerDependencies {
+                performance: &UnexpectedPerformance,
                 network: None,
                 clock: &clock,
                 signer: &signer,
@@ -965,6 +1025,8 @@ mod tests {
         let (url, body) = &attempts[0];
         assert_eq!(url, "https://liskov.example/api/jobs/coverage-result");
         assert!(body.len() <= MAX_SUBMISSION_BYTES);
+        let baseline = include_str!("../vectors/processor-coverage-without-performance-v1.json");
+        assert_eq!(body.as_slice(), baseline.trim_end().as_bytes());
 
         let mut submitted: Value = serde_json::from_slice(body).unwrap();
         let signature = submitted
@@ -1055,6 +1117,66 @@ mod tests {
     }
 
     #[test]
+    fn producer_signs_the_performance_block_only_with_a_native_capability() {
+        let vector: Value = serde_json::from_str(include_str!(
+            "../vectors/processor-coverage-performance-v1.json"
+        ))
+        .unwrap();
+        let performance = &vector["result"]["performance"];
+        let signer = RecordingSigner::succeeding();
+        let delivery = RecordingDelivery::new(true);
+        let dependencies = CoverageProducerDependencies {
+            performance: &FixturePerformance(performance),
+            network: None,
+            clock: &FixedClock(NOW),
+            signer: &signer,
+            delivery: &delivery,
+            android: &FakeAndroid::default(),
+            execution: &FakeExecution::default(),
+            traversal_effects: &crate::network_traversal::NopTraversalEffects,
+            traversal_helper: &crate::network_traversal::DORMANT_HELPER,
+        };
+        let mut block = minted_block();
+        block["performance"] = json!({"version": 1});
+        let coverage = taken(block).unwrap();
+        assert_eq!(
+            run_coverage_producer(&coverage, observation(), &dependencies),
+            CoverageProducerOutcome::Submitted,
+        );
+        let baseline = include_str!("../vectors/processor-coverage-without-performance-v1.json");
+        let mut expected: Value = serde_json::from_str(baseline).unwrap();
+        expected["performance"] = performance.clone();
+        let attempts = delivery.attempts.lock().unwrap();
+        assert_ne!(attempts[0].1.as_slice(), baseline.trim_end().as_bytes());
+        assert_eq!(attempts[0].1, canonical_json_bytes(&expected));
+        expected.as_object_mut().unwrap().remove("signature");
+        assert_eq!(
+            *signer.messages.lock().unwrap(),
+            [canonical_json_bytes(&expected)]
+        );
+
+        let mut javascript = javascript_block();
+        javascript["performance"] = json!({"version": 1});
+        let coverage = taken(javascript).unwrap();
+        let delivery = RecordingDelivery::new(true);
+        assert_eq!(
+            run_coverage_producer(
+                &coverage,
+                observation(),
+                &CoverageProducerDependencies {
+                    performance: &UnexpectedPerformance,
+                    delivery: &delivery,
+                    ..dependencies
+                }
+            ),
+            CoverageProducerOutcome::Submitted,
+        );
+        let javascript_body = &delivery.attempts.lock().unwrap()[0].1;
+        let submitted: Value = serde_json::from_slice(javascript_body).unwrap();
+        assert!(submitted.get("performance").is_none());
+    }
+
+    #[test]
     fn javascript_target_commits_to_the_canonical_outcomes_without_collection() {
         let coverage = taken(javascript_block()).expect("valid block");
         let clock = FixedClock(NOW);
@@ -1066,6 +1188,7 @@ mod tests {
             &coverage,
             observation(),
             &CoverageProducerDependencies {
+                performance: &UnexpectedPerformance,
                 network: None,
                 clock: &clock,
                 signer: &signer,
@@ -1108,6 +1231,7 @@ mod tests {
                 completed_at_ms: NOW - 4_000,
             },
             &CoverageProducerDependencies {
+                performance: &UnexpectedPerformance,
                 network: None,
                 clock: &clock,
                 signer: &signer,
@@ -1141,6 +1265,7 @@ mod tests {
             &coverage,
             observation(),
             &CoverageProducerDependencies {
+                performance: &UnexpectedPerformance,
                 network: None,
                 clock: &clock,
                 signer: &signer,
@@ -1171,6 +1296,7 @@ mod tests {
             &coverage,
             observation(),
             &CoverageProducerDependencies {
+                performance: &UnexpectedPerformance,
                 network: None,
                 clock: &clock,
                 signer: &signer,
@@ -1198,6 +1324,7 @@ mod tests {
             &coverage,
             observation(),
             &CoverageProducerDependencies {
+                performance: &UnexpectedPerformance,
                 network: None,
                 clock: &clock,
                 signer: &signer,
@@ -1224,6 +1351,7 @@ mod tests {
             &coverage,
             observation(),
             &CoverageProducerDependencies {
+                performance: &UnexpectedPerformance,
                 network: None,
                 clock: &clock,
                 signer: &signer,
@@ -1256,6 +1384,7 @@ mod tests {
             &coverage,
             observation(),
             &CoverageProducerDependencies {
+                performance: &UnexpectedPerformance,
                 network: None,
                 clock: &clock,
                 signer: &signer,
@@ -1477,6 +1606,7 @@ mod tests {
             &coverage,
             observation(),
             &CoverageProducerDependencies {
+                performance: &UnexpectedPerformance,
                 network: Some(&sampler),
                 clock: &clock,
                 signer: &signer,
@@ -1535,6 +1665,7 @@ mod tests {
             &coverage,
             observation(),
             &CoverageProducerDependencies {
+                performance: &UnexpectedPerformance,
                 network: Some(&sampler),
                 clock: &clock,
                 signer: &signer,
@@ -1572,6 +1703,7 @@ mod tests {
             &coverage,
             observation(),
             &CoverageProducerDependencies {
+                performance: &UnexpectedPerformance,
                 network: Some(&sampler),
                 clock: &clock,
                 signer: &signer,
@@ -1614,6 +1746,7 @@ mod tests {
             &coverage,
             observation(),
             &CoverageProducerDependencies {
+                performance: &UnexpectedPerformance,
                 network: Some(&sampler),
                 clock: &clock,
                 signer: &signer,

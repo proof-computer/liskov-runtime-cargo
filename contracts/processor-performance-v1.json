@@ -1,0 +1,41 @@
+{
+  "domain": "proof.liskov.processor-fact-catalog.v1",
+  "profile": "processor-coverage-performance-v1",
+  "factKind": "processor_performance",
+  "schemaVersion": 1,
+  "subject": "time_bound_observation",
+  "capture": "platform_coverage_authorized_only",
+  "persistence": "observation",
+  "consumption": ["public_benchmarks_aggregate", "coverage_operator_readback"],
+  "currentProfile": false,
+  "retention": "frozen_coverage_profile.retention_ms",
+  "purpose": "A builder sizes a workload's disk and CPU needs against the fleet before spending.",
+  "namedDecision": "The builder chooses placement.minimums, window length and data layout.",
+  "bounds": {
+    "diskMaxBytes": 268435456,
+    "durationMaxMs": 30000
+  },
+  "fields": ["version", "disk", "cpu", "writableSpace"],
+  "measurements": {
+    "status": ["observed", "unavailable", "failed"],
+    "unavailableOrFailedFields": ["status", "errorCode"],
+    "errorCodes": ["unsupported", "permission_denied", "io_failed", "timed_out"],
+    "observed": {
+      "disk": {
+        "fields": ["status", "method", "bytes", "writeMBps", "readMBps", "durationMs"],
+        "methods": ["direct", "cached"]
+      },
+      "cpu": {
+        "fields": ["status", "workload", "threads", "singleThreadMBps", "allThreadsMBps", "durationMs"],
+        "workloads": ["sha256-v1"]
+      },
+      "writableSpace": {
+        "fields": ["status", "availableBytes", "writeError", "durationMs"],
+        "writeErrors": [null, "edquot", "enospc"],
+        "availableBytes": "Guest-root free bytes before the disk measurement."
+      }
+    }
+  },
+  "forbidden": ["file_paths", "mount_table", "device_names", "device_serials", "customer_data"],
+  "provenance": ["signed_coverage_envelope", "server_minted_challenge"]
+}

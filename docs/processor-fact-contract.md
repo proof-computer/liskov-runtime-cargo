@@ -108,8 +108,9 @@ behavior.
 exercise observed, hidden, denied, and malformed AArch64 property fixtures
 under QEMU/PRoot without external networking. It also takes one live raw
 hardware reading through the real file and syscall source, checks that the
-kernel, guest uid, `MemTotal` and guest-root readings are observed, and sends
-it nowhere.
+kernel, guest uid, `MemTotal` and guest-root readings are observed, runs the
+three performance measurements below, checks that no scratch file remains in
+the guest root, and sends nothing.
 
 ## Coverage hardware profile
 
@@ -179,3 +180,41 @@ command, the probe's exit or the baseline facts. A stale, wrong-profile,
 wrong-catalog or wrong-helper grant produces no raw read, no signature and no
 network call, and a reading too large for the 16 KiB body is never signed or
 sent.
+
+## Performance block
+
+`processor-coverage-performance-v1` (ADR-0331 decision 6, BKLG-20261202-ixy6)
+is an optional block on the coverage result, not a new processor-fact profile.
+The server mints `factAuthorization.performance = {"version": 1}` only when
+the coverage authority allows it. Without that key the signed coverage result
+is unchanged. A JavaScript target never attaches the block.
+
+`liskov-rs` owns the contract. These files are byte copies from its merge
+commit `c4158ed16d2bfd6b879733ba59e29cb21388184b` (PR #2393,
+BKLG-20261202-p142), and offline tests pin their SHA-256:
+
+| File | SHA-256 |
+| --- | --- |
+| `contracts/processor-performance-v1.json` | `5e8385694aa012f2bbca1181d80dc4febabddb78ee32fcec881a38654f2f9679` |
+| `vectors/processor-coverage-performance-v1.json` | `6a800dcb11dcd3e74b7f29b4d3148b674514d025cbd265e9bf37232763d0313c` |
+
+When the key is present on a native-image target, the helper measures three
+parts after the coverage readings it already takes. Each part stops at 30
+seconds. A stop is `failed` with `errorCode` `timed_out` and no measured
+fields. Any other catalog error is `failed`, and a missing capability is
+`unavailable`. The probe still signs and submits.
+
+- Disk: in the guest root, write `min(256 MiB, 5% of available bytes)`,
+  `fsync`, and read it back. `O_DIRECT` reports `method: "direct"` when the
+  filesystem accepts it. Otherwise the read follows `posix_fadvise(DONTNEED)`
+  and the method is `cached`. If the filesystem accepts neither, the part is
+  `unavailable`. The file is removed with the same privileges that created it:
+  `O_TMPFILE`, or create-and-unlink when the filesystem has no unnamed
+  temporary files.
+- CPU: SHA-256 of one fixed 64 MiB buffer (`workload: "sha256-v1"`), once on
+  one thread and once split across `available_parallelism()` threads.
+- Writable space: `availableBytes` is `statvfs("/")` of the guest root before
+  the disk write, the same reading as `coverage_hardware_raw.v1`. `writeError`
+  is `edquot` or `enospc` when that write fails with `EDQUOT` or `ENOSPC`
+  before it reaches its size, and `null` otherwise. The space part stays
+  `observed` in that case and the disk part is `failed`.
