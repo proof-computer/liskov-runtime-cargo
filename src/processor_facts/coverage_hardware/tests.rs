@@ -11,9 +11,11 @@ use super::source::split_device;
 use super::*;
 use crate::diagnostics::canonical_json_bytes;
 use crate::processor_facts::{
-    COVERAGE_HARDWARE_PROFILE, HELPER_CONTRACT_EPOCH, MAX_RESULT_BYTES,
-    PROCESSOR_FACT_RESULT_DOMAIN, ProcessorFact, ProcessorFactKind, UnsignedProcessorFactResult,
-    compiled_coverage_hardware_catalog_digest,
+    COVERAGE_HARDWARE_PROFILE, COVERAGE_HARDWARE_V2_PROFILE, HELPER_CONTRACT_EPOCH,
+    MAX_RESULT_BYTES, PROCESSOR_FACT_RESULT_DOMAIN, PROPERTY_DIRECTORY, PROPERTY_INFO_PATH,
+    ProcessorFact, ProcessorFactKind, UnsignedProcessorFactResult, collect_coverage_android,
+    compiled_coverage_hardware_catalog_digest, compiled_coverage_hardware_v2_catalog_digest,
+    coverage_v2_property_specs,
 };
 
 // The three files are byte copies from liskov-rs at merge commit
@@ -30,6 +32,31 @@ const RESULT_VECTOR_SHA256: &str =
     "f35eb94ee1cdee20cb7245cb3e14a708b254c06927d2ca2ab8a742707e375959";
 const PAYLOAD_VECTOR_SHA256: &str =
     "345099f5cad2e7d8ae95ad66412aa6cbfe6a9bae9f20c2ede4b8b9ab0486961b";
+const V2_CATALOG: &[u8] = include_bytes!("../../../contracts/coverage-hardware-v2.json");
+const V2_RESULT_VECTOR: &[u8] =
+    include_bytes!("../../../vectors/processor-fact-coverage-hardware-v2.json");
+const V2_PAYLOAD_VECTOR: &[u8] = include_bytes!("../../../vectors/processor-hardware-raw-v2.json");
+const V2_CATALOG_SHA256: &str = "8eca5810a0ef7cee68ff5ee04018f4c92dc3622351b7c147873370c556033a93";
+const V2_RESULT_VECTOR_SHA256: &str =
+    "673d781db0a397dc7d0e10c5783990cb948982b9fc3087a9c864d14b58365a5e";
+const V2_PAYLOAD_VECTOR_SHA256: &str =
+    "f1f2dd463e1578f08fcacd47a574d2fea53b2e0e68b499598aa04f8783b84473";
+/// The Motorola job's Android properties, in catalog order. The v2 payload is
+/// the v1 document plus this group.
+const MOTOROLA_ANDROID: &[(&str, &str)] = &[
+    ("ro.build.version.release", "13"),
+    ("ro.build.version.sdk", "33"),
+    ("ro.build.version.security_patch", "2024-08-05"),
+    ("ro.product.manufacturer", "motorola"),
+    ("ro.product.brand", "motorola"),
+    ("ro.product.model", "moto g stylus 5G"),
+    ("ro.product.name", "denver"),
+    ("ro.product.device", "denver"),
+    ("ro.board.platform", "holi"),
+    ("ro.soc.manufacturer", "Qualcomm"),
+    ("ro.soc.model", "SM6375"),
+    ("ro.hardware", "qcom"),
+];
 
 /// A fixture tree. Anything not inserted does not exist.
 pub(crate) struct FixtureSource {
@@ -604,6 +631,241 @@ fn matches_the_shared_coverage_hardware_result_vector() {
         vector["canonicalSigningPayload"].as_str().unwrap(),
     );
     assert!(canonical.len() + 145 <= MAX_RESULT_BYTES);
+}
+
+pub(crate) fn motorola_android_reader() -> crate::processor_facts::FixturePropertyReader {
+    const CONTEXT: &str = "u:object_r:build_prop:s0";
+    let names: Vec<&str> = coverage_v2_property_specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    crate::processor_facts::FixturePropertyReader {
+        files: BTreeMap::from([
+            (
+                PROPERTY_INFO_PATH.to_owned(),
+                Ok(crate::processor_facts::fixture_property_info(
+                    CONTEXT, &names,
+                )),
+            ),
+            (
+                format!("{PROPERTY_DIRECTORY}/{CONTEXT}"),
+                Ok(crate::processor_facts::fixture_property_area(
+                    MOTOROLA_ANDROID,
+                )),
+            ),
+        ]),
+    }
+}
+
+fn v2_document(reader: &crate::processor_facts::FixturePropertyReader) -> Value {
+    serde_json::to_value(coverage_hardware_v2(
+        collect_coverage_hardware(&motorola()),
+        collect_coverage_android(reader),
+    ))
+    .unwrap()
+}
+
+#[test]
+fn copied_v2_contract_files_are_the_pinned_liskov_rs_bytes() {
+    assert_eq!(sha256_hex(V2_CATALOG), V2_CATALOG_SHA256);
+    assert_eq!(sha256_hex(V2_RESULT_VECTOR), V2_RESULT_VECTOR_SHA256);
+    assert_eq!(sha256_hex(V2_PAYLOAD_VECTOR), V2_PAYLOAD_VECTOR_SHA256);
+    assert_eq!(
+        compiled_coverage_hardware_v2_catalog_digest(),
+        format!("sha256:{V2_CATALOG_SHA256}")
+    );
+    // Copying v2 does not move the v1 digest.
+    assert_eq!(
+        compiled_coverage_hardware_catalog_digest(),
+        format!("sha256:{CATALOG_SHA256}")
+    );
+
+    let catalog: Value = serde_json::from_slice(V2_CATALOG).unwrap();
+    assert_eq!(catalog["profile"], COVERAGE_HARDWARE_V2_PROFILE);
+    assert_eq!(catalog["helperContractEpoch"], HELPER_CONTRACT_EPOCH);
+    let facts = catalog["facts"].as_array().unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0]["kind"], "coverage_hardware_raw.v2");
+    assert_eq!(
+        serde_json::from_value::<ProcessorFactKind>(facts[0]["kind"].clone()).unwrap(),
+        ProcessorFactKind::CoverageHardwareRawV2
+    );
+    assert_eq!(
+        ProcessorFactKind::CoverageHardwareRawV2.profile(),
+        COVERAGE_HARDWARE_V2_PROFILE
+    );
+    let fields = facts[0]["fields"].as_array().unwrap();
+    assert_eq!(fields.last().unwrap(), "android");
+    let android_fields = catalog["groups"]["android"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        android_fields,
+        [
+            "androidRelease",
+            "sdkLevel",
+            "securityPatch",
+            "manufacturer",
+            "brand",
+            "model",
+            "productName",
+            "device",
+            "boardPlatform",
+            "socManufacturer",
+            "socModel",
+            "hardware",
+        ]
+    );
+}
+
+#[test]
+fn motorola_v2_fixture_emits_the_shared_payload_and_result_vectors() {
+    let payload: Value = serde_json::from_slice(V2_PAYLOAD_VECTOR).unwrap();
+    let result: Value = serde_json::from_slice(V2_RESULT_VECTOR).unwrap();
+    let emitted = v2_document(&motorola_android_reader());
+    assert_eq!(emitted, payload);
+    assert_eq!(emitted, result["result"]["facts"][0]["value"]);
+    assert_eq!(emitted["android"]["socModel"]["value"], "SM6375");
+    assert_eq!(emitted["android"]["hardware"]["value"], "qcom");
+    // The v1 groups are the v1 payload, unchanged.
+    let v1_payload: Value = serde_json::from_slice(PAYLOAD_VECTOR).unwrap();
+    let mut without_android = emitted.clone();
+    without_android.as_object_mut().unwrap().remove("android");
+    assert_eq!(without_android, v1_payload);
+
+    let vector: Value = serde_json::from_slice(V2_RESULT_VECTOR).unwrap();
+    let expected = &vector["result"];
+    let text = |key: &str| expected[key].as_str().unwrap().to_owned();
+    let facts = vec![ProcessorFact::CoverageHardwareRawV2(coverage_hardware_v2(
+        collect_coverage_hardware(&motorola()),
+        collect_coverage_android(&motorola_android_reader()),
+    ))];
+    let facts_digest = format!(
+        "sha256:{}",
+        sha256_hex(&canonical_json_bytes(
+            &serde_json::to_value(&facts).unwrap()
+        ))
+    );
+    let catalog_digest = compiled_coverage_hardware_v2_catalog_digest();
+    let (authorization_id, challenge, helper_digest) = (
+        text("authorizationId"),
+        text("challenge"),
+        text("helperDigest"),
+    );
+    let unsigned = UnsignedProcessorFactResult {
+        domain: PROCESSOR_FACT_RESULT_DOMAIN,
+        authorization_id: &authorization_id,
+        challenge: &challenge,
+        deployment_id: "deployment-174098",
+        job_id: r#"{"id":"174098","origin":{"kind":"Acurast"}}"#,
+        processor_id: "5C81qALgzdeYUseGhtWPexwufYY83NcrnTazpFMcTizhuBb2",
+        runtime_instance_id: "runtime-instance-174098",
+        profile: COVERAGE_HARDWARE_V2_PROFILE,
+        catalog_digest: &catalog_digest,
+        helper_contract_epoch: HELPER_CONTRACT_EPOCH,
+        helper_version: "0.11.0",
+        helper_digest: &helper_digest,
+        capture_started_at_ms: 1_790_165_966_000,
+        capture_completed_at_ms: 1_790_165_967_500,
+        facts: &facts,
+        facts_digest: &facts_digest,
+    };
+    let unsigned_value = serde_json::to_value(&unsigned).unwrap();
+    assert_eq!(&unsigned_value, expected);
+    assert_eq!(
+        std::str::from_utf8(&canonical_json_bytes(&unsigned_value)).unwrap(),
+        vector["canonicalSigningPayload"].as_str().unwrap(),
+    );
+    assert!(canonical_json_bytes(&unsigned_value).len() + 145 <= MAX_RESULT_BYTES);
+}
+
+#[test]
+fn v2_android_statuses_keep_missing_denied_and_malformed_distinct() {
+    const CONTEXT: &str = "u:object_r:build_prop:s0";
+    let names: Vec<&str> = coverage_v2_property_specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    let mut listed = names.clone();
+    listed.retain(|name| *name != "ro.hardware");
+    let missing = crate::processor_facts::FixturePropertyReader {
+        files: BTreeMap::from([
+            (
+                PROPERTY_INFO_PATH.to_owned(),
+                Ok(crate::processor_facts::fixture_property_info(
+                    CONTEXT, &listed,
+                )),
+            ),
+            (
+                format!("{PROPERTY_DIRECTORY}/{CONTEXT}"),
+                Ok(crate::processor_facts::fixture_property_area(
+                    MOTOROLA_ANDROID,
+                )),
+            ),
+        ]),
+    };
+    let missing = collect_coverage_android(&missing);
+    assert!(matches!(missing.hardware, Availability::NotPresent));
+    assert!(matches!(
+        missing.soc_model,
+        Availability::Observed { ref value } if value == "SM6375"
+    ));
+
+    let denied = crate::processor_facts::FixturePropertyReader {
+        files: BTreeMap::from([
+            (
+                PROPERTY_INFO_PATH.to_owned(),
+                Ok(crate::processor_facts::fixture_property_info(
+                    CONTEXT, &names,
+                )),
+            ),
+            (
+                format!("{PROPERTY_DIRECTORY}/{CONTEXT}"),
+                Err(FileReadFailure::PermissionDenied),
+            ),
+        ]),
+    };
+    assert!(matches!(
+        collect_coverage_android(&denied).soc_manufacturer,
+        Availability::PermissionDenied
+    ));
+
+    let mut area = crate::processor_facts::fixture_property_area(MOTOROLA_ANDROID);
+    area.truncate(crate::processor_facts::PROPERTY_AREA_HEADER_BYTES + 4);
+    let malformed = crate::processor_facts::FixturePropertyReader {
+        files: BTreeMap::from([
+            (
+                PROPERTY_INFO_PATH.to_owned(),
+                Ok(crate::processor_facts::fixture_property_info(
+                    CONTEXT, &names,
+                )),
+            ),
+            (format!("{PROPERTY_DIRECTORY}/{CONTEXT}"), Ok(area)),
+        ]),
+    };
+    assert!(matches!(
+        collect_coverage_android(&malformed).model,
+        Availability::ParseError
+    ));
+
+    // A context outside FALLBACK_CONTEXTS is not guessed when property_info
+    // is absent, so the three new properties stay unread.
+    let guessed = crate::processor_facts::FixturePropertyReader {
+        files: BTreeMap::from([(
+            format!("{PROPERTY_DIRECTORY}/u:object_r:soc_prop:s0"),
+            Ok(crate::processor_facts::fixture_property_area(&[(
+                "ro.soc.model",
+                "SM6375",
+            )])),
+        )]),
+    };
+    assert!(matches!(
+        collect_coverage_android(&guessed).soc_model,
+        Availability::SurfaceHidden
+    ));
 }
 
 /// A four-core phone with one policy, no `soc0`, no kgsl node and readable

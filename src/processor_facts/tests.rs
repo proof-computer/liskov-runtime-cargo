@@ -174,6 +174,10 @@ impl CoverageHardwareCollector for UnreachableCoverageHardware {
     fn collect(&self) -> CoverageHardwareRawFact {
         panic!("a cargo-baseline-v1 grant read raw coverage hardware")
     }
+
+    fn collect_v2(&self) -> CoverageHardwareRawV2Fact {
+        panic!("a cargo-baseline-v1 grant read coverage-hardware-v2")
+    }
 }
 
 struct RecordingSigner<'a> {
@@ -582,7 +586,9 @@ fn every_fact_kind() -> [ProcessorFactKind; 3] {
             assert_eq!(kind.profile(), CARGO_BASELINE_PROFILE);
             kind
         }
-        ProcessorFactKind::CoverageHardwareRaw => unreachable!("not a baseline kind"),
+        ProcessorFactKind::CoverageHardwareRaw | ProcessorFactKind::CoverageHardwareRawV2 => {
+            unreachable!("not a baseline kind")
+        }
     })
 }
 
@@ -1263,6 +1269,9 @@ fn android_serializer_has_no_generic_or_forbidden_field_surface() {
         "customer",
         "socName",
         "phoneName",
+        "socManufacturer",
+        "socModel",
+        "hardware",
     ] {
         assert!(object.get(forbidden).is_none());
     }
@@ -1493,6 +1502,10 @@ impl CoverageHardwareCollector for CountingCoverageHardware<'_> {
             .fetch_add(1, Ordering::SeqCst);
         (self.reading)()
     }
+
+    fn collect_v2(&self) -> CoverageHardwareRawV2Fact {
+        panic!("this collector is the coverage-hardware-v1 reading")
+    }
 }
 
 fn motorola_reading() -> CoverageHardwareRawFact {
@@ -1596,13 +1609,19 @@ fn a_baseline_grant_never_reads_raw_hardware() {
     let calls = delivery.calls.lock().unwrap();
     let body: Value = serde_json::from_slice(&calls[0].1).unwrap();
     assert_eq!(body["profile"], CARGO_BASELINE_PROFILE);
-    assert!(
-        body["facts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|fact| fact["kind"] != "coverage_hardware_raw.v1")
-    );
+    assert!(body["facts"].as_array().unwrap().iter().all(|fact| {
+        fact["kind"] != "coverage_hardware_raw.v1" && fact["kind"] != "coverage_hardware_raw.v2"
+    }));
+    let android = &body["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|fact| fact["kind"] == "cargo_android_corroboration.v1")
+        .unwrap()["value"];
+    assert_eq!(android.as_object().unwrap().len(), ANDROID_PROPERTIES.len());
+    for extra in ["socManufacturer", "socModel", "hardware"] {
+        assert!(android.get(extra).is_none(), "{extra}");
+    }
 }
 
 #[test]
@@ -1619,8 +1638,9 @@ fn mixed_profiles_and_kinds_are_no_grant_at_all() {
         json!(["coverage_hardware_raw.v1", "cargo_android_corroboration.v1"]);
     let mut raw_empty = coverage_authorization_value();
     raw_empty["dueFactKinds"] = json!([]);
-    let mut unknown_profile = coverage_authorization_value();
-    unknown_profile["profile"] = json!("coverage-hardware-v2");
+    // A v2 profile that names the v1 kind is not a v2 grant.
+    let mut v2_naming_v1 = coverage_authorization_value();
+    v2_naming_v1["profile"] = json!(COVERAGE_HARDWARE_V2_PROFILE);
 
     for raw in [
         raw_in_baseline,
@@ -1629,7 +1649,7 @@ fn mixed_profiles_and_kinds_are_no_grant_at_all() {
         raw_twice,
         raw_with_baseline,
         raw_empty,
-        unknown_profile,
+        v2_naming_v1,
     ] {
         let mut response = bootstrap(Some(raw.clone()));
         assert!(
@@ -1649,6 +1669,148 @@ fn mixed_profiles_and_kinds_are_no_grant_at_all() {
         assert_eq!(counters.execution.load(Ordering::SeqCst), 0);
         assert!(delivery.calls.lock().unwrap().is_empty());
     }
+}
+
+fn coverage_v2_authorization_value(kinds: &[&str]) -> Value {
+    let mut value = authorization_value(kinds);
+    value["profile"] = json!(COVERAGE_HARDWARE_V2_PROFILE);
+    value["catalogDigest"] = json!(compiled_coverage_hardware_v2_catalog_digest());
+    value
+}
+
+struct V2GrantCollector {
+    v2_reads: AtomicUsize,
+}
+
+impl CoverageHardwareCollector for V2GrantCollector {
+    fn collect(&self) -> CoverageHardwareRawFact {
+        panic!("a coverage-hardware-v2 grant read the v1 collector")
+    }
+
+    fn collect_v2(&self) -> CoverageHardwareRawV2Fact {
+        self.v2_reads.fetch_add(1, Ordering::SeqCst);
+        coverage_hardware::coverage_hardware_v2(
+            coverage_hardware::collect_coverage_hardware(&coverage_hardware::tests::motorola()),
+            collect_coverage_android(&coverage_hardware::tests::motorola_android_reader()),
+        )
+    }
+}
+
+#[test]
+fn a_v2_grant_parses_only_its_own_kind_and_signs_the_v2_document() {
+    let mut response = bootstrap(Some(coverage_v2_authorization_value(&[
+        "coverage_hardware_raw.v2",
+    ])));
+    let authorization = take_processor_fact_authorization(&mut response).unwrap();
+    assert_eq!(authorization.profile, COVERAGE_HARDWARE_V2_PROFILE);
+    assert_eq!(
+        authorization.due_fact_kinds,
+        vec![ProcessorFactKind::CoverageHardwareRawV2]
+    );
+
+    for raw in [
+        coverage_v2_authorization_value(&[]),
+        coverage_v2_authorization_value(&["coverage_hardware_raw.v2", "coverage_hardware_raw.v2"]),
+        coverage_v2_authorization_value(&["cargo_android_corroboration.v1"]),
+        coverage_v2_authorization_value(&["coverage_hardware_raw.v1"]),
+        {
+            let mut v1 = coverage_authorization_value();
+            v1["dueFactKinds"] = json!(["coverage_hardware_raw.v2"]);
+            v1
+        },
+    ] {
+        let mut response = bootstrap(Some(raw.clone()));
+        assert!(
+            take_processor_fact_authorization(&mut response).is_none(),
+            "{raw}"
+        );
+    }
+
+    let counters = Counters::default();
+    let collector = V2GrantCollector {
+        v2_reads: AtomicUsize::new(0),
+    };
+    let clock = FixedClock(NOW);
+    let hasher = CountingHasher {
+        counters: &counters,
+        digest: HELPER_DIGEST,
+    };
+    let android = CountingAndroid(&counters);
+    let execution = CountingExecution(&counters);
+    let egress = CountingEgress(&counters);
+    let signer = RecordingSigner {
+        counters: &counters,
+        inputs: Mutex::new(Vec::new()),
+    };
+    let delivery = RecordingDelivery::new([true]);
+    let dependencies = ProcessorFactWorkerDependencies {
+        clock: &clock,
+        executable_hasher: &hasher,
+        android: &android,
+        execution: &execution,
+        egress: &egress,
+        coverage_hardware: &collector,
+        signer: &signer,
+        delivery: &delivery,
+    };
+    run_processor_fact_worker(&authorization, &binding(), &dependencies).unwrap();
+    assert_eq!(collector.v2_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.android.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.execution.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.egress.load(Ordering::SeqCst), 0);
+    let calls = delivery.calls.lock().unwrap();
+    let signed: Value = serde_json::from_slice(&calls[0].1).unwrap();
+    let payload: Value =
+        serde_json::from_str(include_str!("../../vectors/processor-hardware-raw-v2.json")).unwrap();
+    assert_eq!(signed["profile"], COVERAGE_HARDWARE_V2_PROFILE);
+    assert_eq!(
+        signed["catalogDigest"],
+        compiled_coverage_hardware_v2_catalog_digest()
+    );
+    assert_eq!(
+        signed["facts"],
+        json!([{"kind": "coverage_hardware_raw.v2", "value": payload}])
+    );
+    assert_eq!(
+        signed["facts"][0]["value"]["android"]
+            .as_object()
+            .unwrap()
+            .len(),
+        12
+    );
+
+    let mut wrong_catalog = authorization.clone();
+    wrong_catalog.catalog_digest = compiled_coverage_hardware_catalog_digest();
+    let counters = Counters::default();
+    let collector = V2GrantCollector {
+        v2_reads: AtomicUsize::new(0),
+    };
+    let hasher = CountingHasher {
+        counters: &counters,
+        digest: HELPER_DIGEST,
+    };
+    let android = CountingAndroid(&counters);
+    let execution = CountingExecution(&counters);
+    let egress = CountingEgress(&counters);
+    let signer = RecordingSigner {
+        counters: &counters,
+        inputs: Mutex::new(Vec::new()),
+    };
+    let delivery = RecordingDelivery::new([true]);
+    let dependencies = ProcessorFactWorkerDependencies {
+        clock: &clock,
+        executable_hasher: &hasher,
+        android: &android,
+        execution: &execution,
+        egress: &egress,
+        coverage_hardware: &collector,
+        signer: &signer,
+        delivery: &delivery,
+    };
+    assert!(run_processor_fact_worker(&wrong_catalog, &binding(), &dependencies).is_err());
+    assert_eq!(collector.v2_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.signing.load(Ordering::SeqCst), 0);
+    assert!(delivery.calls.lock().unwrap().is_empty());
 }
 
 #[test]
