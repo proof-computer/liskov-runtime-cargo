@@ -1,11 +1,11 @@
 //! The processor-fact grant: the raw `processorFacts` bootstrap block, parsed
 //! closed and checked against the one profile it names.
 //!
-//! Two profiles share this envelope and never a grant (Q-20260923-z2uc):
-//! `cargo-baseline-v1` admits a non-empty subset of its three kinds, and
-//! `coverage-hardware-v1` admits exactly `coverage_hardware_raw.v1`, alone. A
-//! grant that names a kind of the other profile is not either profile's grant,
-//! so it parses to nothing and nothing is read.
+//! Three profiles share this envelope and never a grant (Q-20260923-z2uc;
+//! ADR-0079 amendment 2026-10-13): `cargo-baseline-v1` admits a non-empty
+//! subset of its three kinds, and each coverage profile admits exactly its
+//! own raw kind, alone. A grant that names a kind from another profile is not
+//! a grant, so it parses to nothing and nothing is read.
 
 use std::collections::BTreeSet;
 
@@ -13,8 +13,8 @@ use serde::Deserialize;
 
 use super::{
     AUTHORIZATION_FUTURE_TOLERANCE_MS, CARGO_BASELINE_PROFILE, COVERAGE_HARDWARE_PROFILE,
-    HELPER_CONTRACT_EPOCH, MAX_AUTHORIZATION_LIFETIME_MS, PROCESSOR_FACT_AUTHORIZATION_DOMAIN,
-    bounded_identifier, valid_hex, valid_sha256,
+    COVERAGE_HARDWARE_V2_PROFILE, HELPER_CONTRACT_EPOCH, MAX_AUTHORIZATION_LIFETIME_MS,
+    PROCESSOR_FACT_AUTHORIZATION_DOMAIN, bounded_identifier, valid_hex, valid_sha256,
 };
 use crate::protocol::RuntimeBootstrapResponse;
 
@@ -31,6 +31,8 @@ pub enum ProcessorFactKind {
     ControlEgress,
     #[serde(rename = "coverage_hardware_raw.v1")]
     CoverageHardwareRaw,
+    #[serde(rename = "coverage_hardware_raw.v2")]
+    CoverageHardwareRawV2,
 }
 
 impl ProcessorFactKind {
@@ -41,6 +43,7 @@ impl ProcessorFactKind {
                 CARGO_BASELINE_PROFILE
             }
             Self::CoverageHardwareRaw => COVERAGE_HARDWARE_PROFILE,
+            Self::CoverageHardwareRawV2 => COVERAGE_HARDWARE_V2_PROFILE,
         }
     }
 }
@@ -50,7 +53,7 @@ impl ProcessorFactKind {
 fn admitted_kind_count(profile: &str) -> Option<std::ops::RangeInclusive<usize>> {
     match profile {
         CARGO_BASELINE_PROFILE => Some(1..=3),
-        COVERAGE_HARDWARE_PROFILE => Some(1..=1),
+        COVERAGE_HARDWARE_PROFILE | COVERAGE_HARDWARE_V2_PROFILE => Some(1..=1),
         _ => None,
     }
 }

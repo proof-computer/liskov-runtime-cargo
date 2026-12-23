@@ -1,6 +1,8 @@
 //! `coverage_hardware_raw.v1` — the closed raw hardware reading a platform
 //! coverage probe takes under a `coverage-hardware-v1` grant
 //! (BKLG-20260923-9bhd; ADR-0079 probe amendment; Q-20260923-z2uc).
+//! `coverage_hardware_raw.v2` is that document plus an `android` group
+//! (BKLG-20261013-hoex); the v1 struct itself does not gain the group.
 //!
 //! The file list is the one the Motorola job 174098 readback found useful, and
 //! nothing else is opened. The serialized groups are exactly the ones
@@ -97,6 +99,75 @@ pub struct CoverageHardwareRawFact {
     guest_root: GuestRootBytes,
     filesystems: FilesystemReadings,
     thermal_zones: Availability<Vec<ThermalZoneReading>>,
+}
+
+/// The twelve Android status readings `coverage-hardware-v2` adds. This is not
+/// `AndroidCorroborationFact`: a baseline grant still emits only its nine.
+#[derive(Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverageAndroidReadings {
+    pub(crate) android_release: Availability<String>,
+    pub(crate) sdk_level: Availability<String>,
+    pub(crate) security_patch: Availability<String>,
+    pub(crate) manufacturer: Availability<String>,
+    pub(crate) brand: Availability<String>,
+    pub(crate) model: Availability<String>,
+    pub(crate) product_name: Availability<String>,
+    pub(crate) device: Availability<String>,
+    pub(crate) board_platform: Availability<String>,
+    pub(crate) soc_manufacturer: Availability<String>,
+    pub(crate) soc_model: Availability<String>,
+    pub(crate) hardware: Availability<String>,
+}
+
+impl CoverageAndroidReadings {
+    pub(super) fn from_statuses(statuses: [Availability<String>; 12]) -> Self {
+        let [
+            android_release,
+            sdk_level,
+            security_patch,
+            manufacturer,
+            brand,
+            model,
+            product_name,
+            device,
+            board_platform,
+            soc_manufacturer,
+            soc_model,
+            hardware,
+        ] = statuses;
+        Self {
+            android_release,
+            sdk_level,
+            security_patch,
+            manufacturer,
+            brand,
+            model,
+            product_name,
+            device,
+            board_platform,
+            soc_manufacturer,
+            soc_model,
+            hardware,
+        }
+    }
+}
+
+/// The v1 document plus the `android` group. Flattening keeps the v1 groups
+/// at the top level, so a v1 grant's own struct stays byte-identical.
+#[derive(Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverageHardwareRawV2Fact {
+    #[serde(flatten)]
+    raw: CoverageHardwareRawFact,
+    android: CoverageAndroidReadings,
+}
+
+pub(crate) fn coverage_hardware_v2(
+    raw: CoverageHardwareRawFact,
+    android: CoverageAndroidReadings,
+) -> CoverageHardwareRawV2Fact {
+    CoverageHardwareRawV2Fact { raw, android }
 }
 
 #[derive(Serialize, Clone, PartialEq, Eq)]
@@ -208,6 +279,7 @@ enum ThermalTemp {
 
 pub trait CoverageHardwareCollector: Send + Sync {
     fn collect(&self) -> CoverageHardwareRawFact;
+    fn collect_v2(&self) -> CoverageHardwareRawV2Fact;
 }
 
 pub struct SystemCoverageHardwareCollector;
@@ -215,6 +287,13 @@ pub struct SystemCoverageHardwareCollector;
 impl CoverageHardwareCollector for SystemCoverageHardwareCollector {
     fn collect(&self) -> CoverageHardwareRawFact {
         collect_coverage_hardware(&SystemHardwareSource)
+    }
+
+    fn collect_v2(&self) -> CoverageHardwareRawV2Fact {
+        coverage_hardware_v2(
+            collect_coverage_hardware(&SystemHardwareSource),
+            super::collect_coverage_android(&super::SecurePropertyFileReader),
+        )
     }
 }
 

@@ -32,6 +32,9 @@ pub const CARGO_BASELINE_PROFILE: &str = "cargo-baseline-v1";
 /// amendment; Q-20260923-z2uc). Its catalog is a byte copy of the one
 /// `liskov-rs` owns at `slipway-executor-contracts/contracts/`.
 pub const COVERAGE_HARDWARE_PROFILE: &str = "coverage-hardware-v1";
+/// Successor coverage profile (BKLG-20261013-hoex; ADR-0079 amendment
+/// 2026-10-13). Its catalog is a byte copy of the one `liskov-rs` owns.
+pub const COVERAGE_HARDWARE_V2_PROFILE: &str = "coverage-hardware-v2";
 pub const HELPER_CONTRACT_EPOCH: u64 = 1;
 pub const MAX_AUTHORIZATION_LIFETIME_MS: u64 = 5 * 60 * 1000;
 pub const AUTHORIZATION_FUTURE_TOLERANCE_MS: u64 = 60 * 1000;
@@ -79,6 +82,11 @@ const ANDROID_PROPERTIES: [(&str, AndroidField); 9] = [
     ("ro.board.platform", AndroidField::BoardPlatform),
 ];
 
+/// The three chip properties only a `coverage-hardware-v2` grant reads.
+/// `ANDROID_PROPERTIES` stays the baseline nine.
+const COVERAGE_V2_EXTRA_PROPERTIES: [&str; 3] =
+    ["ro.soc.manufacturer", "ro.soc.model", "ro.hardware"];
+
 mod authorization;
 mod coverage_hardware;
 
@@ -86,8 +94,9 @@ pub use authorization::{
     ProcessorFactAuthorization, ProcessorFactKind, take_processor_fact_authorization,
 };
 pub use coverage_hardware::{
-    CoverageHardwareCollector, CoverageHardwareRawFact, HardwareSource, StatvfsReading,
-    SystemCoverageHardwareCollector, SystemHardwareSource,
+    CoverageAndroidReadings, CoverageHardwareCollector, CoverageHardwareRawFact,
+    CoverageHardwareRawV2Fact, HardwareSource, StatvfsReading, SystemCoverageHardwareCollector,
+    SystemHardwareSource,
 };
 
 #[derive(Clone)]
@@ -334,6 +343,38 @@ enum AndroidField {
     BoardPlatform,
 }
 
+impl AndroidField {
+    const fn rule(self) -> PropertyRule {
+        match self {
+            Self::SdkLevel => PropertyRule::SdkLevel,
+            Self::SecurityPatch => PropertyRule::SecurityPatch,
+            Self::Release
+            | Self::Manufacturer
+            | Self::Brand
+            | Self::Model
+            | Self::ProductName
+            | Self::Device
+            | Self::BoardPlatform => PropertyRule::Plain,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PropertySpec {
+    name: &'static str,
+    rule: PropertyRule,
+}
+
+/// How a property value is checked after the shared area read. The length and
+/// printable-ASCII checks are the baseline's; `PROP_VALUE_MAX` is applied when
+/// the area is parsed.
+#[derive(Clone, Copy)]
+enum PropertyRule {
+    Plain,
+    SdkLevel,
+    SecurityPatch,
+}
+
 #[derive(Serialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct KernelAbi {
@@ -411,6 +452,8 @@ enum ProcessorFact {
     Egress(ControlEgressFact),
     #[serde(rename = "coverage_hardware_raw.v1")]
     CoverageHardwareRaw(CoverageHardwareRawFact),
+    #[serde(rename = "coverage_hardware_raw.v2")]
+    CoverageHardwareRawV2(CoverageHardwareRawV2Fact),
 }
 
 #[derive(Serialize)]
@@ -466,12 +509,24 @@ pub fn compiled_coverage_hardware_catalog_digest() -> String {
     )
 }
 
+/// `coverage-hardware-v2`: SHA-256 over the exact bytes copied from
+/// `liskov-rs`, which is also the `catalogDigest` its grants name.
+pub fn compiled_coverage_hardware_v2_catalog_digest() -> String {
+    format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(include_bytes!(
+            "../contracts/coverage-hardware-v2.json"
+        )))
+    )
+}
+
 /// The catalog a grant of `profile` must name. The grant parser admits no
 /// other profile, so `None` never reaches a read.
 fn compiled_catalog_digest_for(profile: &str) -> Option<String> {
     match profile {
         CARGO_BASELINE_PROFILE => Some(compiled_catalog_digest()),
         COVERAGE_HARDWARE_PROFILE => Some(compiled_coverage_hardware_catalog_digest()),
+        COVERAGE_HARDWARE_V2_PROFILE => Some(compiled_coverage_hardware_v2_catalog_digest()),
         _ => None,
     }
 }
@@ -544,11 +599,16 @@ pub(crate) fn run_processor_fact_worker(
             dependencies.egress.collect(&binding.egress_url),
         ));
     }
-    // Only a coverage-hardware-v1 grant can name this kind, and it names
-    // nothing else, so the raw reading never rides beside a baseline fact.
+    // A coverage grant names exactly one kind, so v1 and v2 never ride
+    // together or beside a baseline fact.
     if due.contains(&ProcessorFactKind::CoverageHardwareRaw) {
         facts.push(ProcessorFact::CoverageHardwareRaw(
             dependencies.coverage_hardware.collect(),
+        ));
+    }
+    if due.contains(&ProcessorFactKind::CoverageHardwareRawV2) {
+        facts.push(ProcessorFact::CoverageHardwareRawV2(
+            dependencies.coverage_hardware.collect_v2(),
         ));
     }
     let capture_completed_at_ms = dependencies.clock.now_ms().ok_or(())?;
@@ -720,49 +780,97 @@ impl<R: PropertyFileReader> AndroidFactCollector for AndroidPropertyCollector<R>
     }
 }
 
+fn baseline_property_specs() -> [PropertySpec; 9] {
+    ANDROID_PROPERTIES.map(|(name, field)| PropertySpec {
+        name,
+        rule: field.rule(),
+    })
+}
+
+fn coverage_v2_property_specs() -> [PropertySpec; 12] {
+    let baseline = baseline_property_specs();
+    std::array::from_fn(|index| {
+        if let Some(spec) = baseline.get(index) {
+            *spec
+        } else {
+            PropertySpec {
+                name: COVERAGE_V2_EXTRA_PROPERTIES[index - baseline.len()],
+                rule: PropertyRule::Plain,
+            }
+        }
+    })
+}
+
 fn collect_android_properties(reader: &dyn PropertyFileReader) -> AndroidCorroborationFact {
+    let statuses = collect_property_statuses(reader, &baseline_property_specs());
+    let mut fact = AndroidCorroborationFact::uniform(Availability::NotPresent);
+    for (status, (_, field)) in statuses.into_iter().zip(ANDROID_PROPERTIES) {
+        fact.set(field, status);
+    }
+    fact
+}
+
+/// The twelve coverage-hardware-v2 readings, through the same area reader as
+/// the baseline nine and a v2-only name list. `FALLBACK_CONTEXTS` is unchanged.
+fn collect_coverage_android(reader: &dyn PropertyFileReader) -> CoverageAndroidReadings {
+    let statuses = collect_property_statuses(reader, &coverage_v2_property_specs());
+    let Ok(statuses) = <[Availability<String>; 12]>::try_from(statuses) else {
+        unreachable!("coverage-hardware-v2 android list is twelve readings");
+    };
+    CoverageAndroidReadings::from_statuses(statuses)
+}
+
+fn collect_property_statuses(
+    reader: &dyn PropertyFileReader,
+    specs: &[PropertySpec],
+) -> Vec<Availability<String>> {
     let mut budget = PropertyReadBudget::new();
     match reader.read(PROPERTY_INFO_PATH, &mut budget) {
-        Ok(property_info) => collect_with_property_info(reader, &mut budget, &property_info),
-        Err(FileReadFailure::NotFound) => collect_with_fallback_contexts(reader, &mut budget),
-        Err(error) => AndroidCorroborationFact::uniform(file_failure_availability(error)),
+        Ok(property_info) => {
+            collect_statuses_with_property_info(reader, &mut budget, &property_info, specs)
+        }
+        Err(FileReadFailure::NotFound) => {
+            collect_statuses_with_fallback(reader, &mut budget, specs)
+        }
+        Err(error) => vec![file_failure_availability(error); specs.len()],
     }
 }
 
-fn collect_with_property_info(
+fn collect_statuses_with_property_info(
     reader: &dyn PropertyFileReader,
     budget: &mut PropertyReadBudget,
     property_info: &[u8],
-) -> AndroidCorroborationFact {
+    specs: &[PropertySpec],
+) -> Vec<Availability<String>> {
     let parser = match PropertyInfoParser::new(property_info) {
         Ok(parser) => parser,
         Err(BinaryFormatError::Unsupported) => {
-            return AndroidCorroborationFact::uniform(Availability::Unsupported);
+            return vec![Availability::Unsupported; specs.len()];
         }
         Err(BinaryFormatError::Malformed) => {
-            return AndroidCorroborationFact::uniform(Availability::ParseError);
+            return vec![Availability::ParseError; specs.len()];
         }
     };
 
-    let mut by_context: BTreeMap<String, Vec<(&str, AndroidField)>> = BTreeMap::new();
-    let mut fact = AndroidCorroborationFact::uniform(Availability::SurfaceHidden);
-    for (name, field) in ANDROID_PROPERTIES {
-        match parser.context_for(name) {
+    let mut by_context: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut statuses = vec![Availability::SurfaceHidden; specs.len()];
+    for (index, spec) in specs.iter().enumerate() {
+        match parser.context_for(spec.name) {
             Ok(Some(context)) if valid_property_context(&context) => {
-                by_context.entry(context).or_default().push((name, field));
+                by_context.entry(context).or_default().push(index);
             }
             Ok(Some(_)) | Err(BinaryFormatError::Unsupported) => {
-                fact.set(field, Availability::Unsupported);
+                statuses[index] = Availability::Unsupported;
             }
-            Ok(None) => fact.set(field, Availability::NotPresent),
-            Err(BinaryFormatError::Malformed) => fact.set(field, Availability::ParseError),
+            Ok(None) => statuses[index] = Availability::NotPresent,
+            Err(BinaryFormatError::Malformed) => statuses[index] = Availability::ParseError,
         }
     }
 
-    for (index, (context, properties)) in by_context.into_iter().enumerate() {
-        if index >= MAX_PROPERTY_CONTEXT_FILES {
-            for (_, field) in properties {
-                fact.set(field, Availability::SurfaceHidden);
+    for (group_index, (context, indexes)) in by_context.into_iter().enumerate() {
+        if group_index >= MAX_PROPERTY_CONTEXT_FILES {
+            for index in indexes {
+                statuses[index] = Availability::SurfaceHidden;
             }
             continue;
         }
@@ -770,25 +878,27 @@ fn collect_with_property_info(
         match reader.read(&path, budget) {
             Ok(area) => {
                 let parser = PropertyAreaParser::new(&area);
-                for (name, field) in properties {
-                    fact.set(field, normalize_android_value(field, parser.value(name)));
+                for index in indexes {
+                    let spec = specs[index];
+                    statuses[index] = normalize_property_value(spec.rule, parser.value(spec.name));
                 }
             }
             Err(error) => {
                 let status = file_failure_availability(error);
-                for (_, field) in properties {
-                    fact.set(field, status.clone());
+                for index in indexes {
+                    statuses[index] = status.clone();
                 }
             }
         }
     }
-    fact
+    statuses
 }
 
-fn collect_with_fallback_contexts(
+fn collect_statuses_with_fallback(
     reader: &dyn PropertyFileReader,
     budget: &mut PropertyReadBudget,
-) -> AndroidCorroborationFact {
+    specs: &[PropertySpec],
+) -> Vec<Availability<String>> {
     let mut areas = Vec::new();
     let mut strongest_failure = FileReadFailure::NotFound;
     for context in FALLBACK_CONTEXTS {
@@ -799,30 +909,31 @@ fn collect_with_fallback_contexts(
         }
     }
     if areas.is_empty() {
-        return AndroidCorroborationFact::uniform(file_failure_availability(strongest_failure));
+        return vec![file_failure_availability(strongest_failure); specs.len()];
     }
 
-    let mut fact = AndroidCorroborationFact::uniform(Availability::NotPresent);
-    for (name, field) in ANDROID_PROPERTIES {
-        let mut unresolved = Availability::NotPresent;
-        for area in &areas {
-            match PropertyAreaParser::new(area).value(name) {
-                Ok(Some(value)) => {
-                    unresolved = normalize_android_text(field, value);
-                    break;
-                }
-                Ok(None) => {}
-                Err(BinaryFormatError::Unsupported) => unresolved = Availability::Unsupported,
-                Err(BinaryFormatError::Malformed) => {
-                    if !matches!(unresolved, Availability::Unsupported) {
-                        unresolved = Availability::ParseError;
+    specs
+        .iter()
+        .map(|spec| {
+            let mut unresolved = Availability::NotPresent;
+            for area in &areas {
+                match PropertyAreaParser::new(area).value(spec.name) {
+                    Ok(Some(value)) => {
+                        unresolved = normalize_property_text(spec.rule, value);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(BinaryFormatError::Unsupported) => unresolved = Availability::Unsupported,
+                    Err(BinaryFormatError::Malformed) => {
+                        if !matches!(unresolved, Availability::Unsupported) {
+                            unresolved = Availability::ParseError;
+                        }
                     }
                 }
             }
-        }
-        fact.set(field, unresolved);
-    }
-    fact
+            unresolved
+        })
+        .collect()
 }
 
 fn stronger_file_failure(left: FileReadFailure, right: FileReadFailure) -> FileReadFailure {
@@ -863,19 +974,19 @@ fn valid_property_context(context: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-fn normalize_android_value(
-    field: AndroidField,
+fn normalize_property_value(
+    rule: PropertyRule,
     result: Result<Option<String>, BinaryFormatError>,
 ) -> Availability<String> {
     match result {
-        Ok(Some(value)) => normalize_android_text(field, value),
+        Ok(Some(value)) => normalize_property_text(rule, value),
         Ok(None) => Availability::NotPresent,
         Err(BinaryFormatError::Unsupported) => Availability::Unsupported,
         Err(BinaryFormatError::Malformed) => Availability::ParseError,
     }
 }
 
-fn normalize_android_text(field: AndroidField, value: String) -> Availability<String> {
+fn normalize_property_text(rule: PropertyRule, value: String) -> Availability<String> {
     let trimmed = value.trim_matches(' ');
     if trimmed.len() > MAX_PROPERTY_VALUE_BYTES
         || !trimmed.is_ascii()
@@ -883,8 +994,8 @@ fn normalize_android_text(field: AndroidField, value: String) -> Availability<St
     {
         return Availability::ParseError;
     }
-    match field {
-        AndroidField::SdkLevel => {
+    match rule {
+        PropertyRule::SdkLevel => {
             if trimmed.is_empty()
                 || !trimmed.bytes().all(|byte| byte.is_ascii_digit())
                 || (trimmed.len() > 1 && trimmed.starts_with('0'))
@@ -896,10 +1007,10 @@ fn normalize_android_text(field: AndroidField, value: String) -> Availability<St
                 return Availability::ParseError;
             }
         }
-        AndroidField::SecurityPatch if !valid_iso_date(trimmed) => {
+        PropertyRule::SecurityPatch if !valid_iso_date(trimmed) => {
             return Availability::ParseError;
         }
-        _ => {}
+        PropertyRule::Plain | PropertyRule::SecurityPatch => {}
     }
     Availability::Observed {
         value: trimmed.to_owned(),
@@ -1968,11 +2079,11 @@ fn read_area_u32(bytes: &[u8], offset: usize) -> u32 {
 }
 
 /// AArch64 CI/PRoot entrypoint. It exercises observed, hidden, denied, and
-/// malformed property surfaces entirely from in-memory fixtures, then takes
-/// one live `coverage_hardware_raw.v1` reading through the real source so
-/// PRoot's path translation, `statvfs` and `stat` answer the raw collector. It
-/// performs no resolution, HTTP or bridge operation, and the reading goes
-/// nowhere.
+/// malformed property surfaces entirely from in-memory fixtures, including the
+/// twelve `coverage-hardware-v2` names, then takes one live
+/// `coverage_hardware_raw.v1` reading through the real source so PRoot's path
+/// translation, `statvfs` and `stat` answer the raw collector. It performs no
+/// resolution, HTTP or bridge operation, and the reading goes nowhere.
 #[cfg(feature = "fact-probe")]
 pub fn run_fact_probe_self_test() -> bool {
     const CONTEXT: &str = "u:object_r:build_prop:s0";
@@ -2017,6 +2128,61 @@ pub fn run_fact_probe_self_test() -> bool {
         collect_android_properties(&malformed).model,
         Availability::Unsupported
     );
+    let v2_names: Vec<&str> = coverage_v2_property_specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    // `ro.hardware` is named by property_info and absent from the area, so it
+    // stays not_present rather than a guessed context.
+    let v2_values = [
+        ("ro.build.version.release", "13"),
+        ("ro.soc.model", "SM6375"),
+    ];
+    let v2_reader = FixturePropertyReader {
+        files: BTreeMap::from([
+            (
+                PROPERTY_INFO_PATH.to_owned(),
+                Ok(fixture_property_info(CONTEXT, &v2_names)),
+            ),
+            (
+                format!("{PROPERTY_DIRECTORY}/{CONTEXT}"),
+                Ok(fixture_property_area(&v2_values)),
+            ),
+        ]),
+    };
+    let v2 = collect_coverage_android(&v2_reader);
+    let v2_observed = matches!(
+        v2.soc_model,
+        Availability::Observed { ref value } if value == "SM6375"
+    ) && matches!(v2.hardware, Availability::NotPresent);
+    let mut v2_denied = FixturePropertyReader::default();
+    v2_denied.files.insert(
+        PROPERTY_INFO_PATH.to_owned(),
+        Ok(fixture_property_info(CONTEXT, &v2_names)),
+    );
+    v2_denied.files.insert(
+        format!("{PROPERTY_DIRECTORY}/{CONTEXT}"),
+        Err(FileReadFailure::PermissionDenied),
+    );
+    let v2_denied_ok = matches!(
+        collect_coverage_android(&v2_denied).soc_manufacturer,
+        Availability::PermissionDenied
+    );
+    let mut v2_malformed = FixturePropertyReader::default();
+    v2_malformed.files.insert(
+        PROPERTY_INFO_PATH.to_owned(),
+        Ok(fixture_property_info(CONTEXT, &v2_names)),
+    );
+    let mut truncated_area = fixture_property_area(&v2_values);
+    truncated_area.truncate(PROPERTY_AREA_HEADER_BYTES + 4);
+    v2_malformed.files.insert(
+        format!("{PROPERTY_DIRECTORY}/{CONTEXT}"),
+        Ok(truncated_area),
+    );
+    let v2_malformed_ok = matches!(
+        collect_coverage_android(&v2_malformed).model,
+        Availability::ParseError
+    );
     let raw = serde_json::to_value(coverage_hardware::collect_coverage_hardware(
         &SystemHardwareSource,
     ))
@@ -2026,7 +2192,14 @@ pub fn run_fact_probe_self_test() -> bool {
         && observed(&raw["identity"]["guestUid"])
         && observed(&raw["meminfo"]["memTotalKb"])
         && observed(&raw["guestRoot"]["totalBytes"]);
-    observed_ok && hidden_ok && denied_ok && malformed_ok && raw_ok
+    observed_ok
+        && hidden_ok
+        && denied_ok
+        && malformed_ok
+        && v2_observed
+        && v2_denied_ok
+        && v2_malformed_ok
+        && raw_ok
 }
 
 #[cfg(all(test, not(feature = "fact-probe")))]

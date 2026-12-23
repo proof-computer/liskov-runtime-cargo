@@ -37,13 +37,17 @@ subset of:
 - `cargo_control_egress.v1`
 
 A `coverage-hardware-v1` grant names exactly `["coverage_hardware_raw.v1"]`
-(see [Coverage hardware profile](#coverage-hardware-profile)). A grant that
-mixes the two profiles' kinds, or names an unknown profile, is not a grant.
+(see [Coverage hardware profile](#coverage-hardware-profile)). A
+`coverage-hardware-v2` grant names exactly `["coverage_hardware_raw.v2"]`
+(see [Coverage hardware v2](#coverage-hardware-v2)). A grant that mixes
+profiles' kinds, or names an unknown profile, is not a grant.
 
 The catalog digest is SHA-256 over the exact checked-in bytes of the named
 profile's catalog:
-[`../contracts/cargo-baseline-v1.json`](../contracts/cargo-baseline-v1.json) or
-[`../contracts/coverage-hardware-v1.json`](../contracts/coverage-hardware-v1.json).
+[`../contracts/cargo-baseline-v1.json`](../contracts/cargo-baseline-v1.json),
+[`../contracts/coverage-hardware-v1.json`](../contracts/coverage-hardware-v1.json),
+or
+[`../contracts/coverage-hardware-v2.json`](../contracts/coverage-hardware-v2.json).
 Unknown or malformed data, a stale authorization, an epoch/catalog/version
 mismatch, or a mismatch with the bounded streaming hash of `/proc/self/exe`
 disables capture without affecting customer execution.
@@ -180,6 +184,37 @@ command, the probe's exit or the baseline facts. A stale, wrong-profile,
 wrong-catalog or wrong-helper grant produces no raw read, no signature and no
 network call, and a reading too large for the 16 KiB body is never signed or
 sent.
+
+## Coverage hardware v2
+
+`coverage-hardware-v2` (BKLG-20261013-hoex; ADR-0079 amendment 2026-10-13) is
+the v1 document plus one top-level `android` group of twelve status readings.
+It admits exactly `coverage_hardware_raw.v2`, alone. The baseline catalog, its
+nine `ANDROID_PROPERTIES`, and the v1 catalog, digest and vectors are
+unchanged. A baseline grant does not read or emit `socManufacturer`,
+`socModel` or `hardware`.
+
+`liskov-rs` owns the contract. These files are byte copies from its
+`origin/main` commit `0231241afee9570b0e5937fb3438e4822be43a58`
+(BKLG-20261013-3crb), and offline tests pin their SHA-256:
+
+| File | SHA-256 |
+| --- | --- |
+| `contracts/coverage-hardware-v2.json` (its `catalogDigest`) | `8eca5810a0ef7cee68ff5ee04018f4c92dc3622351b7c147873370c556033a93` |
+| `vectors/processor-fact-coverage-hardware-v2.json` | `673d781db0a397dc7d0e10c5783990cb948982b9fc3087a9c864d14b58365a5e` |
+| `vectors/processor-hardware-raw-v2.json` | `f1f2dd463e1578f08fcacd47a574d2fea53b2e0e68b499598aa04f8783b84473` |
+
+The twelve readings use the same property-area reader as the baseline nine,
+under a v2-only name list: the nine baseline properties plus
+`ro.soc.manufacturer`, `ro.soc.model` and `ro.hardware`. Values use the
+baseline property grammar (at most 64 printable ASCII bytes, with the sdk and
+date rules only on those two fields) and the `PROP_VALUE_MAX` area bound.
+That is stricter than the catalog's 128-byte server decode, which states no
+character rule, so the helper can emit `parse_error` for a value the server
+would still accept. `FALLBACK_CONTEXTS` is not extended; a property the reader
+cannot place keeps its own status. The Motorola job 174098 fixture, with
+those twelve properties observed, reproduces the v2 payload vector and the
+unsigned result's canonical signing bytes.
 
 ## Performance block
 
